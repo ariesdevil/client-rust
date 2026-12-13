@@ -304,169 +304,33 @@ impl<PdC: PdClient> RemoteScanner<PdC> {
     /// Fetch the next TiKV page, scanning exactly one currently located region.
     ///
     /// The request is clamped to the first region overlapping the remaining
-    /// range and its RPC limit is always `SCANNER_BATCH_SIZE`. A region error
-    /// causes the current start key to be located again, so a split never turns
-    /// one page into a multi-region fan-out.
-    ///
-    /// The page state machine follows client-go's `Scanner.getData`
-    /// (txnkv/txnsnapshot/scan.go): a full page means more data may remain in
-    /// this region span; resume after the last returned key with `next_key()`
-    /// (the key+'\x00' successor trick client-go's `NextKey` uses). When that
-    /// lands exactly on the range end the scan is done; otherwise, if the
-    /// span holds an exact multiple of the batch size, the next page can come
-    /// back empty, same as client-go discovering EOF on its next getData. A
-    /// short page means the TiKV span has been fully emitted: if it was the
-    /// last region in the range the remote stream is done, otherwise the next
-    /// page starts at the region's end key.
+    /// range and its RPC limit is always `SCANNER_BATCH_SIZE`; see
+    /// [`fetch_region_page`] for the page state machine.
     async fn fetch_remote_page(&mut self) -> Result<Vec<KvPair>> {
         self.check_allow_operation()?;
-        let keyspace = self.keyspace;
-        let mut region_backoff = self.retry_options.region_backoff.clone();
-
-        loop {
-            let range: BoundRange = (self.next_start.clone(), self.end.clone()).into();
-            let (enc_start, enc_end) = range.encode_keyspace(keyspace, KeyMode::Txn).into_keys();
-            let enc_start: Vec<u8> = enc_start.into();
-            let enc_end: Vec<u8> = enc_end.map(Into::into).unwrap_or_default();
-
-            // Locate only the region holding the current start key; paginating
-            // region-sequentially never needs the rest of the range. On every
-            // retry this is rebuilt from `next_start`, so a split can only
-            // select the first child. A start key with no region is an error
-            // rather than EOF.
-            let region = self
-                .pd_client
-                .region_for_key(&Key::from(enc_start.clone()))
-                .await?;
-
-            // Clamp the request to the intersection of the region and the
-            // remaining range. The start key already lies inside the region,
-            // so only the end needs clamping; an empty end key is unbounded.
-            let region_end: Vec<u8> = region.end_key().into();
-            let (span, span_end) =
-                if region_end.is_empty() || (!enc_end.is_empty() && region_end > enc_end) {
-                    // The region covers the rest of the range.
-                    let span: BoundRange = if enc_end.is_empty() {
-                        BoundRange::range_from(enc_start.clone().into())
-                    } else {
-                        (enc_start.clone(), enc_end.clone()).into()
-                    };
-                    (span, enc_end.clone())
-                } else {
-                    let span: BoundRange = (enc_start.clone(), region_end.clone()).into();
-                    (span, region_end)
-                };
-
-            let region_store = match self
-                .pd_client
-                .clone()
-                .map_region_to_store(region.clone())
-                .await
-            {
-                Ok(store) => store,
-                Err(error) => {
-                    self.retry_region_client_error(&region, &mut region_backoff, error)
-                        .await?;
-                    continue;
-                }
-            };
-
-            let request = new_scan_request(
-                span,
-                self.timestamp.clone(),
-                SCANNER_BATCH_SIZE,
-                false,
-                false,
-            );
-            let plan = match PlanBuilder::new(self.pd_client.clone(), keyspace, request)
-                .single_region_with_store(region_store.clone())
-                .await
-            {
-                Ok(builder) => builder
-                    .resolve_lock(
-                        self.timestamp.clone(),
-                        self.retry_options.lock_backoff.clone(),
-                        keyspace,
-                    )
-                    .plan(),
-                Err(error) => {
-                    self.retry_region_client_error(&region, &mut region_backoff, error)
-                        .await?;
-                    continue;
-                }
-            };
-
-            let mut response = match plan.execute().await {
-                Ok(response) => response,
-                Err(error) if is_grpc_error(&error) => {
-                    self.retry_region_client_error(&region, &mut region_backoff, error)
-                        .await?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-
-            if let Some(region_error) = response.region_error() {
-                let Some(delay) = region_backoff.next_delay_duration() else {
-                    return Err(Error::RegionError(Box::new(region_error)));
-                };
-                let retry_immediately =
-                    handle_region_error(self.pd_client.clone(), region_error, region_store).await?;
-                if !retry_immediately {
-                    sleep(delay).await;
-                }
-                continue;
+        let range: BoundRange = (self.next_start.clone(), self.end.clone()).into();
+        let (start, end) = range
+            .encode_keyspace(self.keyspace, KeyMode::Txn)
+            .into_keys();
+        let end: Vec<u8> = end.map(Into::into).unwrap_or_default();
+        let page = fetch_region_page(
+            &self.pd_client,
+            self.keyspace,
+            &self.timestamp,
+            &self.retry_options,
+            start.into(),
+            &end,
+            SCANNER_BATCH_SIZE,
+            false,
+        )
+        .await?;
+        match page.next_start {
+            Some(next_start) => {
+                self.next_start = Key::from(next_start).truncate_keyspace(self.keyspace);
             }
-            if let Some(errors) = response.key_errors() {
-                return Err(Error::MultipleKeyErrors(errors));
-            }
-
-            let page: Vec<KvPair> = response.pairs.into_iter().map(Into::into).collect();
-            if page.len() as u32 == SCANNER_BATCH_SIZE {
-                let last = page.last().expect("a full page is never empty");
-                let next_start = last.key().clone().truncate_keyspace(keyspace).next_key();
-                // A full page can land exactly on the range end; stop there
-                // instead of issuing an empty-range RPC for the next page.
-                if self
-                    .end
-                    .as_ref()
-                    .is_some_and(|end| !end.is_empty() && next_start >= *end)
-                {
-                    self.eof = true;
-                }
-                self.next_start = next_start;
-            } else if span_end.is_empty()
-                || (!enc_end.is_empty() && span_end.as_slice() >= enc_end.as_slice())
-            {
-                self.eof = true;
-            } else {
-                self.next_start = Key::from(span_end).truncate_keyspace(keyspace);
-            }
-            return Ok(page.truncate_keyspace(keyspace));
+            None => self.eof = true,
         }
-    }
-
-    /// Invalidate the failed location and apply the transaction's region
-    /// backoff before locating the current start key again.
-    async fn retry_region_client_error(
-        &self,
-        region: &RegionWithLeader,
-        backoff: &mut Backoff,
-        error: Error,
-    ) -> Result<()> {
-        self.pd_client
-            .invalidate_region_cache(region.ver_id())
-            .await;
-        if is_grpc_error(&error) {
-            if let Ok(store_id) = region.get_store_id() {
-                self.pd_client.invalidate_store_cache(store_id).await;
-            }
-        }
-        let Some(delay) = backoff.next_delay_duration() else {
-            return Err(error);
-        };
-        sleep(delay).await;
-        Ok(())
+        Ok(page.pairs.truncate_keyspace(self.keyspace))
     }
 
     fn check_allow_operation(&self) -> Result<()> {
@@ -479,6 +343,205 @@ impl<PdC: PdClient> RemoteScanner<PdC> {
             | TransactionStatus::Dropped => Err(Error::OperationAfterCommitError),
         }
     }
+}
+
+/// One region-clamped page of a forward transactional scan, in keyspace-encoded
+/// keys.
+pub(super) struct RegionScanPage {
+    /// The pairs of the page in key order, with keyspace-encoded keys.
+    pub(super) pairs: Vec<KvPair>,
+    /// The encoded key the next page starts at, or `None` when the range is
+    /// exhausted.
+    pub(super) next_start: Option<Vec<u8>>,
+}
+
+/// Scan at most `limit` pairs of the keyspace-encoded range `[start, end)`
+/// (an empty `end` is unbounded) from the single region holding `start`.
+///
+/// The request is clamped to the intersection of that region and the range, so
+/// it never fans out to every region overlapping the range. A region error
+/// causes `start` to be located again, so a split can only select the first
+/// child.
+///
+/// The page state machine follows client-go's `Scanner.getData`
+/// (txnkv/txnsnapshot/scan.go): a full page means more data may remain in
+/// this region span; resume after the last returned key with `next_key()`
+/// (the key+'\x00' successor trick client-go's `NextKey` uses). When that
+/// lands exactly on the range end the scan is done; otherwise, if the span
+/// holds an exact multiple of `limit`, the next page can come back empty, same
+/// as client-go discovering EOF on its next getData. A short page means the
+/// TiKV span has been fully emitted: if it was the last region in the range
+/// the scan is done, otherwise the next page starts at the region's end key.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fetch_region_page<PdC: PdClient>(
+    pd_client: &Arc<PdC>,
+    keyspace: Keyspace,
+    timestamp: &Timestamp,
+    retry_options: &RetryOptions,
+    start: Vec<u8>,
+    end: &[u8],
+    limit: u32,
+    key_only: bool,
+) -> Result<RegionScanPage> {
+    assert!(limit > 0, "a region scan page needs a non-zero limit");
+    let mut region_backoff = retry_options.region_backoff.clone();
+
+    loop {
+        // Locate only the region holding the start key; paginating
+        // region-sequentially never needs the rest of the range. On every retry
+        // this is located again, so a split can only select the first child. A
+        // start key with no region is an error rather than EOF.
+        let region = pd_client.region_for_key(&Key::from(start.clone())).await?;
+
+        // Clamp the request to the intersection of the region and the
+        // remaining range. The start key already lies inside the region, so
+        // only the end needs clamping; an empty end key is unbounded.
+        let region_end: Vec<u8> = region.end_key().into();
+        let (span, span_end) =
+            if region_end.is_empty() || (!end.is_empty() && region_end.as_slice() > end) {
+                // The region covers the rest of the range.
+                let span: BoundRange = if end.is_empty() {
+                    BoundRange::range_from(start.clone().into())
+                } else {
+                    (start.clone(), end.to_vec()).into()
+                };
+                (span, end.to_vec())
+            } else {
+                let span: BoundRange = (start.clone(), region_end.clone()).into();
+                (span, region_end)
+            };
+
+        let region_store = match pd_client.clone().map_region_to_store(region.clone()).await {
+            Ok(store) => store,
+            Err(error) => {
+                retry_region_client_error(pd_client, &region, &mut region_backoff, error).await?;
+                continue;
+            }
+        };
+
+        let request = new_scan_request(span, timestamp.clone(), limit, key_only, false);
+        let plan = match PlanBuilder::new(pd_client.clone(), keyspace, request)
+            .single_region_with_store(region_store.clone())
+            .await
+        {
+            Ok(builder) => builder
+                .resolve_lock(
+                    timestamp.clone(),
+                    retry_options.lock_backoff.clone(),
+                    keyspace,
+                )
+                .plan(),
+            Err(error) => {
+                retry_region_client_error(pd_client, &region, &mut region_backoff, error).await?;
+                continue;
+            }
+        };
+
+        let mut response = match plan.execute().await {
+            Ok(response) => response,
+            Err(error) if is_grpc_error(&error) => {
+                retry_region_client_error(pd_client, &region, &mut region_backoff, error).await?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        if let Some(region_error) = response.region_error() {
+            let Some(delay) = region_backoff.next_delay_duration() else {
+                return Err(Error::RegionError(Box::new(region_error)));
+            };
+            let retry_immediately =
+                handle_region_error(pd_client.clone(), region_error, region_store).await?;
+            if !retry_immediately {
+                sleep(delay).await;
+            }
+            continue;
+        }
+        if let Some(errors) = response.key_errors() {
+            return Err(Error::MultipleKeyErrors(errors));
+        }
+
+        let pairs: Vec<KvPair> = response.pairs.into_iter().map(Into::into).collect();
+        let next_start = if pairs.len() as u32 >= limit {
+            let last = pairs.last().expect("a full page is never empty");
+            let next_start: Vec<u8> = last.key().clone().next_key().into();
+            // A full page can land exactly on the range end; stop there
+            // instead of issuing an empty-range RPC for the next page.
+            (end.is_empty() || next_start.as_slice() < end).then_some(next_start)
+        } else if span_end.is_empty() || (!end.is_empty() && span_end.as_slice() >= end) {
+            None
+        } else {
+            Some(span_end)
+        };
+        return Ok(RegionScanPage { pairs, next_start });
+    }
+}
+
+/// Collect up to `limit` pairs of the keyspace-encoded range, one region at a
+/// time, stopping as soon as the limit is reached.
+///
+/// Each request asks only for the pairs still missing, so a limited scan over a
+/// range that spans many regions reads at most `limit` pairs and contacts only
+/// the regions it needs, instead of fetching up to `limit` pairs from every
+/// overlapping region before truncating.
+pub(super) async fn scan_region_sequential<PdC: PdClient>(
+    pd_client: Arc<PdC>,
+    keyspace: Keyspace,
+    timestamp: Timestamp,
+    retry_options: RetryOptions,
+    range: BoundRange,
+    limit: u32,
+    key_only: bool,
+) -> Result<Vec<KvPair>> {
+    let (start, end) = range.into_keys();
+    let mut start: Vec<u8> = start.into();
+    let end: Vec<u8> = end.map(Into::into).unwrap_or_default();
+    let mut pairs = Vec::new();
+    if !end.is_empty() && start >= end {
+        return Ok(pairs);
+    }
+    let mut remaining = limit;
+    while remaining > 0 {
+        let page = fetch_region_page(
+            &pd_client,
+            keyspace,
+            &timestamp,
+            &retry_options,
+            start,
+            &end,
+            remaining,
+            key_only,
+        )
+        .await?;
+        remaining = remaining.saturating_sub(u32::try_from(page.pairs.len()).unwrap_or(u32::MAX));
+        pairs.extend(page.pairs);
+        match page.next_start {
+            Some(next_start) => start = next_start,
+            None => break,
+        }
+    }
+    Ok(pairs)
+}
+
+/// Invalidate the failed location and apply the region backoff before the
+/// caller locates its start key again.
+async fn retry_region_client_error<PdC: PdClient>(
+    pd_client: &Arc<PdC>,
+    region: &RegionWithLeader,
+    backoff: &mut Backoff,
+    error: Error,
+) -> Result<()> {
+    pd_client.invalidate_region_cache(region.ver_id()).await;
+    if is_grpc_error(&error) {
+        if let Ok(store_id) = region.get_store_id() {
+            pd_client.invalidate_store_cache(store_id).await;
+        }
+    }
+    let Some(delay) = backoff.next_delay_duration() else {
+        return Err(error);
+    };
+    sleep(delay).await;
+    Ok(())
 }
 
 fn invalid_scanner_error() -> Error {
@@ -919,6 +982,174 @@ mod tests {
             (vec![250, 250], vec![]),
         ];
         assert_eq!(*requests.lock().unwrap(), expected);
+    }
+
+    /// A scan request as `(start, end, limit, key_only, reverse)`.
+    type RecordedScan = (Vec<u8>, Vec<u8>, u32, bool, bool);
+
+    /// A mock PD client over the three default mock regions whose KV client
+    /// records each scan request.
+    fn recording_scan_client(
+        data: BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> (Arc<MockPdClient>, Arc<Mutex<Vec<RecordedScan>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_cloned = requests.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let scan = req
+                    .downcast_ref::<kvrpcpb::ScanRequest>()
+                    .expect("only scan requests are expected");
+                requests_cloned.lock().unwrap().push((
+                    scan.start_key.clone(),
+                    scan.end_key.clone(),
+                    scan.limit,
+                    scan.key_only,
+                    scan.reverse,
+                ));
+                let mut response = mock_scan_response(&data, scan);
+                if scan.key_only {
+                    for pair in &mut response.pairs {
+                        pair.value.clear();
+                    }
+                }
+                Ok(Box::new(response) as Box<dyn Any>)
+            },
+        )));
+        (pd_client, requests)
+    }
+
+    fn read_only_txn(pd_client: Arc<MockPdClient>) -> Transaction<MockPdClient> {
+        Transaction::new(
+            Timestamp::default(),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        )
+    }
+
+    #[tokio::test]
+    async fn limited_scan_keys_stops_at_the_limit_without_later_regions() {
+        // Region2 alone holds far more keys than the limit, so region3 must not
+        // be contacted at all.
+        let data: BTreeMap<Vec<u8>, Vec<u8>> = (0..300u32)
+            .map(|i| (format!("r2k{i:04}").into_bytes(), b"v".to_vec()))
+            .chain((0..5u8).map(|i| (vec![250, 250, i], b"v".to_vec())))
+            .collect();
+        let (pd_client, requests) = recording_scan_client(data);
+        let mut txn = read_only_txn(pd_client);
+
+        let keys: Vec<Key> = txn.scan_keys(.., 10).await.unwrap().collect();
+
+        let expected: Vec<Key> = (0..10u32)
+            .map(|i| format!("r2k{i:04}").into_bytes().into())
+            .collect();
+        assert_eq!(keys, expected);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                (vec![], vec![10], 10, true, false),
+                (vec![10], vec![250, 250], 10, true, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn limited_scan_asks_each_region_only_for_the_missing_pairs() {
+        let data: BTreeMap<Vec<u8>, Vec<u8>> = (0..3u8)
+            .map(|i| (vec![20, i], vec![i]))
+            .chain((0..5u8).map(|i| (vec![250, 250, i], vec![100 + i])))
+            .collect();
+        let expected: Vec<KvPair> = data
+            .iter()
+            .take(6)
+            .map(|(key, value)| KvPair::new(key.clone(), value.clone()))
+            .collect();
+        let (pd_client, requests) = recording_scan_client(data);
+        let mut txn = read_only_txn(pd_client);
+
+        let pairs: Vec<KvPair> = txn.scan(.., 6).await.unwrap().collect();
+
+        assert_eq!(pairs, expected);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                (vec![], vec![10], 6, false, false),
+                (vec![10], vec![250, 250], 6, false, false),
+                (vec![250, 250], vec![], 3, false, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn limited_scan_clamps_to_the_range_end_and_resumes_a_full_page() {
+        // The range ends inside region2; a page that exactly fills the
+        // remaining limit resumes after its last key only while it is inside
+        // the range.
+        let data: BTreeMap<Vec<u8>, Vec<u8>> = (0..8u8).map(|i| (vec![20, i], vec![i])).collect();
+        let (pd_client, requests) = recording_scan_client(data);
+        let mut txn = read_only_txn(pd_client);
+
+        let keys: Vec<Key> = txn
+            .scan_keys(vec![20, 2]..vec![20, 6], 100)
+            .await
+            .unwrap()
+            .collect();
+
+        assert_eq!(
+            keys,
+            (2..6u8).map(|i| vec![20, i].into()).collect::<Vec<Key>>()
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![(vec![20, 2], vec![20, 6], 100, true, false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn limited_scan_overlays_buffered_mutations() {
+        // Buffered deletions raise the fetched limit so deleted keys cannot
+        // starve the result, and buffered puts are merged in key order.
+        let data: BTreeMap<Vec<u8>, Vec<u8>> = (0..6u8).map(|i| (vec![20, i], vec![i])).collect();
+        let (pd_client, requests) = recording_scan_client(data);
+        let mut txn = Transaction::new(
+            Timestamp::default(),
+            pd_client,
+            TransactionOptions::new_optimistic().drop_check(crate::CheckLevel::None),
+            Keyspace::Disable,
+        );
+        txn.delete(vec![20, 0]).await.unwrap();
+        txn.put(vec![20, 1], vec![99]).await.unwrap();
+
+        let pairs: Vec<KvPair> = txn.scan(vec![20]..vec![21], 3).await.unwrap().collect();
+
+        assert_eq!(
+            pairs,
+            vec![
+                KvPair::new(vec![20, 1], vec![99]),
+                KvPair::new(vec![20, 2], vec![2]),
+                KvPair::new(vec![20, 3], vec![3]),
+            ]
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![(vec![20], vec![21], 4, false, false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_scan_keeps_the_multi_region_request() {
+        let data: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let (pd_client, requests) = recording_scan_client(data);
+        let mut txn = read_only_txn(pd_client);
+
+        let pairs: Vec<KvPair> = txn.scan_reverse(.., 5).await.unwrap().collect();
+
+        assert!(pairs.is_empty());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests
+            .iter()
+            .all(|(_, _, limit, _, reverse)| *limit == 5 && *reverse));
     }
 
     #[tokio::test]

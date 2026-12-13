@@ -1378,6 +1378,65 @@ async fn txn_scan_reverse() -> Result<()> {
 
 #[tokio::test]
 #[serial]
+async fn txn_scan_limit_multi_regions() -> Result<()> {
+    init().await?;
+    let client =
+        TransactionClient::new_with_config(pd_addrs(), Config::default().with_default_keyspace())
+            .await?;
+
+    // Keys in `keys` should locate in different regions. See `init()` for boundary of regions.
+    let keys: Vec<Key> = vec![
+        0x00000000_u32.to_be_bytes().to_vec(),
+        0x40000000_u32.to_be_bytes().to_vec(),
+        0x80000000_u32.to_be_bytes().to_vec(),
+        0xC0000000_u32.to_be_bytes().to_vec(),
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    let values: Vec<Vec<u8>> = (0..keys.len())
+        .map(|i| format!("v{}", i).into_bytes())
+        .collect();
+    let pairs: Vec<(Key, Vec<u8>)> = keys.iter().cloned().zip(values).collect();
+
+    let option = TransactionOptions::new_optimistic().drop_check(tikv_client::CheckLevel::Warn);
+    let mut t = client.begin_with_options(option.clone()).await?;
+    for (k, v) in &pairs {
+        t.put(k.clone(), v.clone()).await?;
+    }
+    t.commit().await?;
+
+    // A limited forward scan over the whole keyspace returns exactly the first
+    // `limit` pairs in key order, whichever regions hold them, with or without
+    // values.
+    let mut t2 = client.begin_with_options(option).await?;
+    for limit in 1..=pairs.len() + 1 {
+        let limit_u32 = u32::try_from(limit).unwrap();
+        let expected: Vec<(Key, Vec<u8>)> = pairs.iter().take(limit).cloned().collect();
+        let resp = t2
+            .scan(.., limit_u32)
+            .await?
+            .map(|kv| (kv.0, kv.1))
+            .collect::<Vec<(Key, Vec<u8>)>>();
+        assert_eq!(resp, expected, "scan limit {limit}");
+        let keys_only = t2.scan_keys(.., limit_u32).await?.collect::<Vec<Key>>();
+        assert_eq!(
+            keys_only,
+            expected.into_iter().map(|(k, _)| k).collect::<Vec<Key>>(),
+            "scan_keys limit {limit}"
+        );
+    }
+    // A range starting inside a later region skips the earlier ones.
+    let from_second: BoundRange = (keys[1].clone()..).into();
+    let resp = t2.scan_keys(from_second, 2).await?.collect::<Vec<Key>>();
+    assert_eq!(resp, keys[1..3].to_vec());
+    t2.commit().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[serial]
 async fn txn_scan_reverse_multi_regions() -> Result<()> {
     init().await?;
     let client =

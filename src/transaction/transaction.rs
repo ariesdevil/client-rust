@@ -828,6 +828,23 @@ impl<PdC: PdClient> Transaction<PdC> {
                 !key_only,
                 reverse,
                 move |new_range, new_limit| async move {
+                    // A forward scan walks the range one region at a time and
+                    // stops at the limit, like client-go, so a limited scan over a
+                    // long range does not read `new_limit` pairs from every region.
+                    // Boxed like `Plan::execute`, so the region loop does not grow
+                    // every future that awaits a scan.
+                    if !reverse {
+                        return Box::pin(scanner::scan_region_sequential(
+                            rpc,
+                            keyspace,
+                            timestamp,
+                            retry_options,
+                            new_range,
+                            new_limit,
+                            key_only,
+                        ))
+                        .await;
+                    }
                     let request = new_scan_request(
                         new_range,
                         timestamp.clone(),
